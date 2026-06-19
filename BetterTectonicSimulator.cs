@@ -63,6 +63,13 @@ public class BetterTectonicSimulator : MonoBehaviour
     [SerializeField] private bool profileDeepOwnershipInnerLoop = false;
     [SerializeField] private bool profileDeepOceanCacheInnerLoop = false;
 
+    [Tooltip("When true, BaseDataPass runs the original 6-phase split loop so CoreFields / " +
+             "SlopeRuggedness / PlateStress / BoundaryProtection are each profiled separately. " +
+             "When false (default), phases 1-4 run as one fused loop (a single tile fetch + " +
+             "null-check per cell instead of four) which is meaningfully faster. Per-cell " +
+             "outputs are identical either way.")]
+    [SerializeField] private bool profileBaseDataPhases = false;
+
     [SerializeField] private bool logOwnershipScoreDiagnostics = false;
 
     [Tooltip("Heavy debug mode. This creates profiler samples for every tile. Leave OFF for normal profiling/performance testing.")]
@@ -18223,6 +18230,183 @@ public class BetterTectonicSimulator : MonoBehaviour
         // Patch 12: single loop split into 6 sequential passes so each phase can be
         // individually profiled. Markers fire once per pass (not per cell) — zero
         // profiler distortion. Results are identical to the original single loop.
+        //
+        // Performance: when profileBaseDataPhases = false (default), phases 1-4 run as a
+        // single fused loop below (one tile fetch + null-check per cell instead of four).
+        // When true, the original four separate phase passes run (the else branch) so each
+        // can be profiled individually. Per-cell outputs are identical in both paths.
+        if (!profileBaseDataPhases)
+        {
+            // ── Phases 1-4 fused: CoreFields + SlopeRuggedness + PlateStress + BoundaryProtection ──
+            // Each cell's phases depend only on its own earlier-phase outputs and precomputed
+            // maps; the only neighbour reads (slope) hit the elevation MAP, not neighbour tiles,
+            // so single-pass fusion is safe. The CoreFields marker covers all four here.
+            // [Cube-sphere note] the leftX/rightX/y±1 neighbour reads below are the equirectangular
+            // wrap that the Tier-2 neighbour-index table will replace.
+            using (ProfilerBaseDataCoreFields.Auto())
+            {
+                int fusedTotalCells = width * height;
+                bool writeSlopeFlat = baseLocalSlopeFlat.IsCreated
+                    && baseLocalSlopeFlat.Length == fusedTotalCells;
+                bool writeBoundaryProtFlat = baseBoundaryErosionProtectionFlat.IsCreated
+                    && baseBoundaryErosionProtectionFlat.Length == fusedTotalCells;
+
+                for (int x = 0; x < width; x++)
+                {
+                    int leftX  = x == 0 ? width - 1 : x - 1;
+                    int rightX = x == width - 1 ? 0 : x + 1;
+
+                    for (int y = 0; y < height; y++)
+                    {
+                        MapTileData tile = tiles[x, y];
+                        if (tile == null)
+                        {
+                            tile = new MapTileData(x, y);
+                            tiles[x, y] = tile;
+                        }
+
+                        // ---- Phase 1: CoreFields ----
+                        int visualPlateId = localVisualPlateMap[x, y];
+
+                        float elevation = localElevationMap[x, y];
+                        float boundaryStrength = localBoundaryStrengthMap[x, y];
+                        float boundaryStrength01 = boundaryStrength < 0f ? 0f : (boundaryStrength > 1f ? 1f : boundaryStrength);
+
+                        bool isOcean = elevation < localSeaLevel;
+                        float waterDepth = isOcean ? localSeaLevel - elevation : 0f;
+
+                        float continentalCrust = localContinentalCrustMap != null ? localContinentalCrustMap[x, y] : 0f;
+
+                        TectonicBoundaryType boundaryType = localBoundaryTypeMap[x, y];
+
+                        float uplift = localTectonicUpliftMap[x, y];
+                        float rift   = localRiftMap[x, y];
+                        float fault  = localFaultMap[x, y];
+
+                        float erosionOffset = localErosionOffsetMap != null ? localErosionOffsetMap[x, y] : 0f;
+
+                        tile.plateId               = visualPlateId;
+                        tile.secondaryPlateId      = localSecondaryPlateMap[x, y];
+                        tile.plateBoundaryStrength = boundaryStrength;
+
+                        tile.elevation  = elevation;
+                        tile.isOcean    = isOcean;
+                        tile.waterDepth = waterDepth;
+
+                        tile.isShallowSea = isOcean && waterDepth <= 0.10f;
+                        tile.isDeepOcean  = isOcean && waterDepth >= 0.26f;
+
+                        tile.continentalCrust = continentalCrust;
+                        tile.oceanicCrust     = 1f - continentalCrust;
+
+                        tile.isDrownedContinentalShelf =
+                            isOcean && continentalCrust >= localContinentalShelfCrustThreshold;
+
+                        tile.isContinentalShelf =
+                            tile.isDrownedContinentalShelf && waterDepth <= localContinentalShelfMaxDepth;
+
+                        tile.boundaryType    = boundaryType;
+                        tile.isPlateBoundary =
+                            boundaryType != TectonicBoundaryType.None &&
+                            boundaryStrength >= localBoundaryProcessStrengthThreshold;
+
+                        tile.tectonicUplift = uplift + rift;
+
+                        float ruggedness = fault + boundaryStrength * 0.35f;
+                        tile.ruggedness = ruggedness < 0f ? 0f : (ruggedness > 1f ? 1f : ruggedness);
+
+                        tile.erosionHeightOffset = erosionOffset;
+                        tile.erosionAmount       = erosionOffset < 0f ? -erosionOffset : 0f;
+                        tile.sedimentAmount      = erosionOffset > 0f ?  erosionOffset : 0f;
+
+                        tile.rainfallErosionPotential = 0f;
+                        tile.soilDepth             = 0f;
+                        tile.rockExposure          = 0f;
+                        tile.fertileSediment       = 0f;
+                        tile.soilFertilityModifier = 1f;
+
+                        // Visible river/lake fields intentionally reset here.
+                        tile.flowTargetX        = -1;
+                        tile.flowTargetY        = -1;
+                        tile.flowAccumulation   = 0f;
+                        tile.drainageBasinId    = -1;
+                        tile.isRiverSource      = false;
+                        tile.hasRiver           = false;
+                        tile.riverId            = -1;
+                        tile.riverStrength      = 0f;
+                        tile.isLake             = false;
+                        tile.isInlandBasin      = false;
+                        tile.lakeDepth          = 0f;
+                        tile.isFloodplain       = false;
+                        tile.floodplainStrength = 0f;
+                        tile.isDelta            = false;
+                        tile.deltaStrength      = 0f;
+
+                        // ---- Phase 2: SlopeRuggedness (neighbour ELEVATION reads from the map) ----
+                        float maxSlope = 0f;
+
+                        float s = elevation - localElevationMap[leftX, y];
+                        if (s < 0f) s = -s;
+                        if (s > maxSlope) maxSlope = s;
+
+                        s = elevation - localElevationMap[rightX, y];
+                        if (s < 0f) s = -s;
+                        if (s > maxSlope) maxSlope = s;
+
+                        if (y > 0)
+                        {
+                            s = elevation - localElevationMap[x, y - 1];
+                            if (s < 0f) s = -s;
+                            if (s > maxSlope) maxSlope = s;
+                        }
+                        if (y + 1 < height)
+                        {
+                            s = elevation - localElevationMap[x, y + 1];
+                            if (s < 0f) s = -s;
+                            if (s > maxSlope) maxSlope = s;
+                        }
+
+                        float localSlope   = maxSlope * invSlopeDebugScale;
+                        float clampedSlope = localSlope > 1f ? 1f : localSlope;
+                        tile.localSlope    = clampedSlope;
+                        if (writeSlopeFlat) baseLocalSlopeFlat[y * width + x] = clampedSlope;
+
+                        // ---- Phase 3: PlateStress ----
+                        int physicsPlateId = localPhysicsPlateMap[x, y];
+                        float crustStress = physicsPlateId >= 0 && physicsPlateId < plateCacheCount
+                            ? localPlateStressCache[physicsPlateId] * invMaxPlateStress
+                            : 0f;
+                        tile.crustStress = crustStress < 0f ? 0f : (crustStress > 1f ? 1f : crustStress);
+
+                        // ---- Phase 4: BoundaryProtection (reuses phase-1 boundaryStrength/uplift) ----
+                        float protection = 0f;
+                        if (localPreserveBoundaryPeaks)
+                        {
+                            if (boundaryStrength > localBoundaryProcessStrengthThreshold)
+                            {
+                                float bp = boundaryStrength01 * localBoundaryPeakErosionReduction;
+                                if (bp > protection) protection = bp;
+                            }
+
+                            float positiveUplift = uplift > 0f ? uplift : 0f;
+                            if (positiveUplift > 0.001f)
+                            {
+                                float up = positiveUplift * invMaxPositiveUplift;
+                                if (up > 1f) up = 1f;
+                                up *= localUpliftPeakErosionReduction;
+                                if (up > protection) protection = up;
+                            }
+
+                            if (protection > 1f) protection = 1f;
+                        }
+                        tile.boundaryErosionProtection = protection;
+                        if (writeBoundaryProtFlat) baseBoundaryErosionProtectionFlat[y * width + x] = protection;
+                    }
+                }
+            }
+        }
+        else
+        {
 
         // ── Phase 1: CoreFields ──────────────────────────────────────────────────
         // Basic reads, core tile field writes, ruggedness, erosion, soil/river resets.
@@ -18432,6 +18616,7 @@ public class BetterTectonicSimulator : MonoBehaviour
         }
         } // writeBoundaryProtFlat scope
         ProfilerBaseDataBoundaryProtection.End();
+        } // end else (profileBaseDataPhases split path for phases 1-4)
 
         // ── Phase 5: HydrologyDebug ──────────────────────────────────────────────
         // Patch 19: split into two sub-phases.
